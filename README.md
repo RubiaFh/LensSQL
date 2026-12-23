@@ -4,7 +4,7 @@
 
 ## Release scope
 
-This repository provides source code for training and BIRD-dev evaluation. The DDL generator also uses a subset of Spider training examples. Spider inference and evaluation are outside this release.
+This repository provides source code for training and BIRD-dev evaluation. The DDL generator also uses a subset of Spider training examples.
 
 Download the datasets and base models separately. All schema graphs, column projections, training schedules, adapters, and validation scores are produced locally. The release does not include model checkpoints, the original curated training set, or cached predictions.
 
