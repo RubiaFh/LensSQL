@@ -19,7 +19,7 @@ from lenssql.pairs import (
     training_pairs,
 )
 from lenssql.versions import VERIFIERS
-from prepare import db_groups
+from preprocessing.prepare import db_groups
 
 
 def main():

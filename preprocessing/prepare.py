@@ -88,6 +88,9 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--spider", type=Path)
+    parser.add_argument(
+        "--eligible", type=Path, help="Optional local JSON list of approved BIRD training sample IDs"
+    )
     parser.add_argument("--limit", type=int)
     parser.add_argument(
         "--projections",
@@ -101,9 +104,9 @@ def main():
 
     args = parser.parse_args()
     train = args.split == "train"
-    if train and not (args.spider and args.schedule):
-        parser.error("Training requires --spider and --schedule")
-    if not train and (args.spider or args.schedule):
+    if train and not args.spider:
+        parser.error("Training requires --spider")
+    if not train and (args.spider or args.schedule or args.eligible):
         parser.error("Only BIRD questions and retrieval inputs are allowed at inference")
     if args.limit is not None and (train or args.limit < 1):
         parser.error("--limit is for a BIRD-dev smoke test")
@@ -112,9 +115,14 @@ def main():
     dbs = root / (split + "_databases")
     tok = Tokenizer.from_file(str(args.base / "tokenizer.json"))
     items = list(bird_items(root, split, args.projections))[: args.limit]
+    if args.eligible:
+        keep = set(read(args.eligible))
+        items = [r for r in items if r["sample_id"] in keep]
+        if len(items) != len(keep):
+            raise ValueError("Unknown training ID")
     if not items:
         parser.error("Empty projection file")
-    if train:
+    if train and args.schedule:
         schedule = read(args.schedule)
         if set(schedule["sample_ids"]) != {r["sample_id"] for r in items}:
             raise ValueError("List schedule and train projections must cover the same sample IDs")
@@ -161,9 +169,10 @@ def main():
         with (out / "train_list.jsonl").open("w", encoding="utf8") as f:
             for i in sorted(trained["list"]):
                 emit(f, trained["list"][i])
-        (out / "schedule.json").write_text(
-            json.dumps({"sample_ids": schedule["sample_ids"]}), encoding="utf8"
-        )
+        if args.schedule:
+            (out / "schedule.json").write_text(
+                json.dumps({"sample_ids": schedule["sample_ids"]}), encoding="utf8"
+            )
         combined = [trained["ddl"][i] for i in sorted(trained["ddl"])] + [
             mixed[i] for i in sorted(mixed)
         ]
