@@ -176,43 +176,6 @@ def _seed_trace_features_prepared(target_texts, candidate_pairs, catalog, query_
     return out, missing
 
 
-def case_score_features(scores, case):
-    ordered = np.sort(scores)[::-1]
-    padded = np.pad(ordered[:20], (0, max(0, 20 - len(ordered[:20]))))
-    eps = 1e-7
-    entropy = -np.mean(scores * np.log(scores + eps) + (1.0 - scores) * np.log(1.0 - scores + eps))
-    counts = [np.sum(scores >= threshold) for threshold in (0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.40)]
-    gaps = [padded[i] - padded[i + 1] for i in (0, 1, 2, 4, 9, 14)]
-    return np.asarray(
-        [
-            len(scores),
-            len(case["candidate_tables"]),
-            case["base_columns_count"],
-            case["base_tables_count"],
-            case["question_token_count"],
-            case["evidence_token_count"],
-            float(np.sum(scores)),
-            float(np.mean(scores)),
-            float(np.std(scores)),
-            float(entropy),
-            *padded[:10],
-            *counts,
-            *gaps,
-        ],
-        dtype=np.float32,
-    )
-
-
-def worst_gold_rank(scores, case, cap):
-    order = np.argsort(-scores, kind="stable")
-    ranked = [case["candidates"][int(index)] for index in order]
-    ranks = {pair: index + 1 for index, pair in enumerate(ranked)}
-    reachable = case["gold_tables"] <= case["candidate_tables"] and case["gold_columns"] <= set(ranked)
-    if not reachable:
-        return min(cap, len(ranked))
-    return min(cap, max((ranks[pair] for pair in case["gold_columns"]), default=1))
-
-
 def build_corpus(
     *,
     base_path: str,

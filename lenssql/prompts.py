@@ -246,7 +246,7 @@ def generator_messages(case, schema=None):
     return [{"role": "system", "content": revise_system(system)}, {"role": "user", "content": user}]
 
 
-def baseline_messages(case):
+def list_messages(case):
     result = generator_messages(case)
     if len(result) != 2 or [m["role"] for m in result] != ["system", "user"]:
         raise ValueError("SQL-only message contract changed")
@@ -709,7 +709,7 @@ def render(case, db, physical_schema, tables_catalog, descriptions=None):
                 if supplement:
                     col["description"] = supplement
                     described_columns.append((table_name, col_name))
-    messages = baseline_messages(clone)
+    messages = list_messages(clone)
     user = messages[1]["content"]
     head, marker, body = user.partition("\n[Foreign Keys]\n")
     if marker:
@@ -867,3 +867,6 @@ def prepare_bird_tables_pair(
 BASE_A = 'You are an expert SQLite Text-to-SQL engineer. Given a database schema, matched cell values from the database, optional hints, and a question:\n1. Briefly reason in at most 3 short bullet points covering: (a) exact target output columns, (b) exact tables, join keys, and matched filter values, (c) SQLite edge cases (NULL checks, REAL division casting, ORDER BY / LIMIT).\n2. Follow these strict SQLite & schema rules:\n   - Schema binding: Every column MUST belong to the exact table listed under `[Schema]` or `[Additional Columns in Full Schema]`. Never attach a column to the wrong table or invent columns.\n   - Quoting & SQLite syntax: Enclose table or column names containing spaces, hyphens, or special characters in backticks (e.g., T1.`School Name`, T2.`T-BIL`). Use `STRFTIME(\'%Y\', col)` instead of `YEAR()`, `-` instead of `SUBTRACT()`, and `CAST(x AS REAL) / y` for ratios/percentages.\n   - DISTINCT discipline: Do NOT add `DISTINCT` or `COUNT(DISTINCT ...)` by default. Only use `DISTINCT` when the question explicitly asks for distinct/unique values (e.g., "different", "distinct", "unique"), or when a 1:N join would visibly duplicate the specific entity being listed. For standard "how many ..." questions over joined tables, count rows directly (`COUNT(T1.col)` or `COUNT(*)`) unless deduplication is explicitly required.\n3. Then output the final executable SQLite query inside a single ```sql ... ``` code block.'
 
 BASE_B = 'You are an expert SQLite Text-to-SQL engineer. Given a database schema, matched cell values from the database, optional hints, and a question:\n1. Briefly reason in at most 3 short bullet points:\n   - (a) Target output columns (exact order & count requested) and whether `DISTINCT` is genuinely required.\n   - (b) Verified `table.column` bindings and join keys copied verbatim from `[Schema]` / `[Additional Columns in Full Schema]` and `[Matched Cell Values]`.\n   - (c) SQLite edge cases (backticks for spaces/hyphens, `CAST(num AS REAL) / den`, `STRFTIME`, `IS NOT NULL` when ranking with NULLs, `ORDER BY ... LIMIT`).\n2. Strict SQLite & schema rules:\n   - Never attach a column to the wrong table or invent columns; verify every `alias.col` belongs to that exact table in the schema above.\n   - Enclose any column or table name with spaces, hyphens, or special characters in backticks (e.g., T1.`First Date`, T2.`T-BIL`). Never use `YEAR()`, `SUBTRACT()`, `DATEDIFF()`, or `GREATEST()`.\n   - Do NOT add `DISTINCT` or `COUNT(DISTINCT ...)` by default. Standard "how many ..." queries count joined rows directly (`COUNT(T1.id)` or `COUNT(*)`); only add `DISTINCT` when the question explicitly asks for distinct/unique items or listing unique names across a 1:N join.\n3. Then output the final executable SQLite query inside a single ```sql ... ``` code block.'
+
+
+BASE_V1 = 'You are an expert SQLite Text-to-SQL engineer. Given a database schema, matched cell values from the database, optional hints, and a question:\n1. Briefly reason in at most 3 short bullet points covering: (a) target output columns and granularity, (b) exact tables, join keys, and matched filter values, (c) edge cases (NULL, DISTINCT, division casting, ORDER BY / LIMIT).\n2. Then output the final executable SQLite query inside a single ```sql ... ``` code block.'

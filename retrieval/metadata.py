@@ -95,7 +95,8 @@ def norm(s) -> str:
 
 class Metadata:
     def __init__(self, schemas_path: str):
-        schemas = json.load(open(schemas_path, encoding="utf-8"))
+        with open(schemas_path, encoding="utf-8") as source:
+            schemas = json.load(source)
         self.tbl_cols: Dict[str, Dict[str, set]] = {}
         self.fk_adj: Dict[str, Dict[str, set]] = {}
         self.fk_set: Dict[str, set] = {}

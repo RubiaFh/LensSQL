@@ -13,7 +13,7 @@ def log(msg: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Sample one SQL prompt file from a local chat endpoint.")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model", required=True)
@@ -23,45 +23,51 @@ def main() -> None:
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=1536)
     parser.add_argument("--seed", type=int, default=20261214)
+    parser.add_argument("--seed-stride", type=int, default=0,
+                        help="Issue separate single-draw requests with this seed increment")
     parser.add_argument("--concurrency", type=int, default=24)
     args = parser.parse_args()
+    if args.n < 1 or args.seed_stride < 0:
+        parser.error("Use a positive draw count and nonnegative seed increment")
 
-    rows = [json.loads(l) for l in args.input.open(encoding="utf-8") if l.strip()]
+    with args.input.open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     if len({r["sample_id"] for r in rows}) != len(rows):
         raise ValueError("duplicate input IDs")
     from hashlib import sha256
 
-    from lenssql.versions import GENERATORS
+    from lenssql.versions import PROMPTS
 
     by_id = {r["sample_id"]: r for r in rows}
-    if any(r.get("prompt_version") not in GENERATORS.values() for r in rows):
+    if any(r.get("prompt_version") not in PROMPTS for r in rows):
         raise ValueError("Unrecognized generator prompt")
 
     def fingerprint(row):
         return sha256(
             json.dumps(
-                [row, args.model, args.n, args.temperature, args.top_p, args.max_tokens, args.seed],
+                [row, args.model, args.n, args.temperature, args.top_p, args.max_tokens, args.seed, args.seed_stride],
                 sort_keys=True,
             ).encode()
         ).hexdigest()
 
     done_ids = set()
     if args.out.exists():
-        for l in args.out.open(encoding="utf-8"):
-            l = l.strip()
-            if l:
-                try:
-                    rec = json.loads(l)
-                    sid = rec["sample_id"]
-                    if (
-                        sid in done_ids
-                        or rec["input_hash"] != fingerprint(by_id[sid])
-                        or len(rec["samples"]) != args.n
-                    ):
-                        raise ValueError("stale or duplicate generation")
-                    done_ids.add(sid)
-                except Exception as exc:
-                    raise ValueError("Check the existing sample file before resuming") from exc
+        with args.out.open(encoding="utf-8") as existing:
+            for l in existing:
+                l = l.strip()
+                if l:
+                    try:
+                        rec = json.loads(l)
+                        sid = rec["sample_id"]
+                        if (
+                            sid in done_ids
+                            or rec["input_hash"] != fingerprint(by_id[sid])
+                            or len(rec["samples"]) != args.n
+                        ):
+                            raise ValueError("stale or duplicate generation")
+                        done_ids.add(sid)
+                    except Exception as exc:
+                        raise ValueError("Check the existing sample file before resuming") from exc
     todo = [r for r in rows if r["sample_id"] not in done_ids]
     log(
         f"model={args.model} total={len(rows)} cached={len(done_ids)} todo={len(todo)} n={args.n} temp={args.temperature}"
@@ -81,14 +87,23 @@ def main() -> None:
         return s
 
     def fetch_one(row):
+        if not args.seed_stride:
+            return fetch_group(row, args.n, args.seed)
+        samples = []
+        for k in range(args.n):
+            group = fetch_group(row, 1, args.seed + args.seed_stride * k)
+            samples.append(dict(group["samples"][0], k=k))
+        return dict(group, n=args.n, samples=samples)
+
+    def fetch_group(row, count, seed):
         payload = {
             "model": args.model,
             "messages": row["messages"],
-            "n": args.n,
+            "n": count,
             "temperature": args.temperature,
             "top_p": args.top_p,
             "max_tokens": args.max_tokens,
-            "seed": args.seed,
+            "seed": seed,
         }
         last_err = ""
         for attempt in range(3):
@@ -105,7 +120,7 @@ def main() -> None:
                     }
                     for idx, c in enumerate(choices)
                 ]
-                if len(samples) != args.n:
+                if len(samples) != count:
                     raise ValueError("incomplete model response")
                 return {
                     "input_hash": fingerprint(row),
@@ -114,7 +129,7 @@ def main() -> None:
                     "db_id": row["db_id"],
                     "question_id": str(row.get("question_id", row["sample_id"])),
                     "model": args.model,
-                    "n": args.n,
+                    "n": count,
                     "temperature": args.temperature,
                     "samples": samples,
                 }

@@ -10,15 +10,9 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from peft import LoraConfig, get_peft_model
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    get_cosine_schedule_with_warmup,
-    set_seed,
-)
+from lenssql.versions import GENERATORS
 
-EXPECTED_PROMPT_VERSION = "route_a_fsql_bm3_mv1_json_20261215_v1"
+EXPECTED_PROMPT_VERSION = GENERATORS["list"]
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
@@ -78,7 +72,7 @@ def check_fresh_noop(model, sample_row: dict) -> float:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Train the List generator adapter on local supervision.")
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--train", type=Path, required=True)
     parser.add_argument("--schedule", type=Path, required=True)
@@ -90,11 +84,18 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--min-free-gib", type=float, default=2.5)
     args = parser.parse_args()
+    from peft import LoraConfig, get_peft_model
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        get_cosine_schedule_with_warmup,
+        set_seed,
+    )
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required")
-    if "coder" not in args.base.name.casefold():
-        raise ValueError("--base must be original Qwen2.5-Coder-7B-Instruct")
+    if not (args.base / "config.json").is_file():
+        raise ValueError("--base must point to the local Qwen2.5-Coder-7B-Instruct directory")
     if (args.base / "adapter_config.json").exists():
         raise ValueError("--base must not be an adapter")
 
@@ -106,10 +107,14 @@ def main() -> None:
     if free_gib < args.min_free_gib:
         raise RuntimeError(f"Insufficient free disk: {free_gib:.2f} GiB < {args.min_free_gib} GiB")
 
-    rows = [json.loads(l) for l in args.train.open(encoding="utf-8") if l.strip()]
+    with args.train.open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     by_sid = {r["sample_id"]: r for r in rows}
     sched = json.loads(args.schedule.read_text(encoding="utf-8"))
+    from lenssql.versions import SCHEDULE_VERSION
     sched_sids = sched["sample_ids"]
+    if sched.get("version") != SCHEDULE_VERSION or set(sched_sids) != set(by_sid) or len(by_sid) != len(rows):
+        raise ValueError("Incompatible schedule or training population")
     log(f"Loaded {len(rows)} unique rows & {len(sched_sids)} scheduled exposures.")
 
     for i, r in enumerate(rows):
@@ -137,7 +142,7 @@ def main() -> None:
         f_ids = tokenizer(full, add_special_tokens=False)["input_ids"]
         if f_ids != r["input_ids"] or (len(f_ids) - len(p_ids)) != r["target_length"]:
             raise ValueError(f"Runtime tokenizer mismatch on sample {r['sample_id']}")
-    log("Runtime tokenizer & PROMPT_VERSION preflight PASSED on 51 samples.")
+    log("Generator tokenizer and prompt version checks passed.")
 
     set_seed(args.seed)
     base_model = AutoModelForCausalLM.from_pretrained(
@@ -296,7 +301,7 @@ def main() -> None:
             encoding="utf-8",
         )
         log("TRAINING COMPLETED:\n" + json.dumps(summary, indent=2))
-    except Exception as exc:
+    except BaseException as exc:
         state_path.write_text(
             json.dumps({"status": "failed", "step": global_step, "error": str(exc)}, indent=2),
             encoding="utf-8",

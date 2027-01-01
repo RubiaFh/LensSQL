@@ -1,0 +1,2 @@
+# Use a separate Linux/CUDA environment for vLLM inference.
+vllm==0.19.0

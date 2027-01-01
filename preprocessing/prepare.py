@@ -18,13 +18,16 @@ from lenssql.data import (
     emit,
     encode,
     read,
+    records,
+    load_reference,
 )
-from lenssql.versions import GENERATORS
+from lenssql.versions import GENERATORS, INDEPENDENT, versions
+from .catalogs import column_profile, generation_notes, select_spider
 
 
-def pack(tok, item, arm, messages, target=None):
+def pack(tok, item, arm, messages, target=None, stamps=GENERATORS):
     row = {k: item[k] for k in ("sample_id", "question_id", "db_id")}
-    row.update(messages=messages, prompt_version=GENERATORS[arm])
+    row.update(messages=messages, prompt_version=stamps[arm])
     if target is not None:
         ids, length = encode(tok, messages, arm, target)
         row.update(input_ids=ids, target_length=length, target_SQL=target)
@@ -38,36 +41,14 @@ def db_groups(items):
     return groups
 
 
-def spider_rows(root, tok, out):
-    raw = read(root / "train_spider.json")
+def spider_rows(root, tok, out, entries):
     schemas = {s["db_id"]: s for s in read(root / "tables.json")}
-    tiers = [[], [], []]
-    for i, row in enumerate(raw, 1):
-        sql = row["query"].strip()
-        db = row["db_id"]
-        qid = row.get("question_id", i)
-        sql_low = " " + sql.lower() + " "
-        joins = sql_low.count(" join ")
-        tier = 0 if joins >= 2 else (1 if joins or sql_low.count("select ") >= 2 else 2)
-        tiers[tier].append(
-            dict(
-                question_id=qid,
-                db_id=db,
-                sample_id=f"spider::{db}::{qid}",
-                question=row["question"],
-                target_SQL=sql,
-            )
-        )
-    rng = random.Random(12345)
-    for tier in tiers:
-        rng.shuffle(tier)
-    entries = (tiers[0] + tiers[1] + tiers[2])[:2022]
     dbs = root / "database"
     result = {}
     for db, group in db_groups(entries).items():
         catalog = Catalog(dbs, schemas[db])
         tables = p.prepare_spider_single_tables(catalog.schema, catalog.examples)
-        index, enums = value_index(out, "ddl_extra", dbs, db)
+        index, enums = value_index(out, "ddl_extra", dbs, schemas[db])
         for i, item in group:
             hits = v.link_question_v2(index, enums, item["question"], "", top_k=12)
             messages = ddl_messages(item, tables, [], [], hits, tok, item["target_SQL"])
@@ -75,87 +56,101 @@ def spider_rows(root, tok, out):
     return result
 
 
-def value_index(out, tag, dbs, db):
+def value_index(out, tag, dbs, schema):
+    db = schema["db_id"]
     file = out / "values" / tag / (db + ".json.gz")
     cache = v.build_or_load_cache(tag, dbs, [db], file)[db]
-    return v.DBValueIndex(db, cache), v._extract_lowcard_enums({}, cache)
+    profile = column_profile(dbs, schema)
+    file.with_suffix(".profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf8")
+    return v.DBValueIndex(db, cache), v._extract_lowcard_enums(profile, cache)
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Render List, DDL and Base prompts from local schema projections.")
     parser.add_argument("split", choices=["train", "dev"])
     parser.add_argument("--bird", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--spider", type=Path)
-    parser.add_argument(
-        "--eligible", type=Path, help="Optional local JSON list of approved BIRD training sample IDs"
-    )
+    parser.add_argument("--reviews", type=Path, help="Completed train-only decision file from preprocessing.curation")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--spider-review", type=Path, help="Reviewed Spider training IDs (JSONL)")
+    parser.add_argument("--generation-notes", type=Path, help="Column descriptions, disambiguation and formulas")
+    parser.add_argument("--catalog", type=Path, help="Static reference catalog with schema_map entries")
     parser.add_argument(
         "--projections",
         type=Path,
         required=True,
         help="Local JSON array with db_id, question_id and selected column indices or table_column_map.schema_map. Use one-based train IDs and native BIRD-dev IDs.",
     )
-    parser.add_argument(
-        "--schedule", type=Path, help="List training exposure order, JSON object with sample_ids"
-    )
-
     args = parser.parse_args()
     train = args.split == "train"
-    if train and not args.spider:
-        parser.error("Training requires --spider")
-    if not train and (args.spider or args.schedule or args.eligible):
+    if train and not (args.spider and args.spider_review):
+        parser.error("Training requires --spider and --spider-review")
+    if not train and (args.spider or args.reviews or args.spider_review):
         parser.error("Only BIRD questions and retrieval inputs are allowed at inference")
     if args.limit is not None and (train or args.limit < 1):
         parser.error("--limit is for a BIRD-dev smoke test")
     split = args.split
     root = args.bird / split
+    marker = root / "dataset.json"
+    dataset = read(marker)["dataset"] if marker.exists() else "bird"
+    stamps = versions(split, dataset)
+    if dataset == "spider" and args.generation_notes:
+        parser.error("BIRD column notes do not apply to Spider")
+    reference = load_reference(args.catalog)
+    notes = generation_notes(args.generation_notes, split)
+    if train:
+        extra_rows = select_spider(read(args.spider / "train_spider.json"), records(args.spider_review))
     dbs = root / (split + "_databases")
     tok = Tokenizer.from_file(str(args.base / "tokenizer.json"))
     items = list(bird_items(root, split, args.projections))[: args.limit]
-    if args.eligible:
-        keep = set(read(args.eligible))
-        items = [r for r in items if r["sample_id"] in keep]
-        if len(items) != len(keep):
-            raise ValueError("Unknown training ID")
+    if args.reviews:
+        from preprocessing.curation import apply_reviews
+        items = apply_reviews(items, root, args.reviews)
     if not items:
         parser.error("Empty projection file")
-    if train and args.schedule:
-        schedule = read(args.schedule)
-        if set(schedule["sample_ids"]) != {r["sample_id"] for r in items}:
-            raise ValueError("List schedule and train projections must cover the same sample IDs")
     schemas = {s["db_id"]: s for s in read(root / (split + "_tables.json"))}
     out = args.out
+    if out.exists() and any(out.iterdir()):
+        parser.error("Use an empty output directory")
     out.mkdir(exist_ok=True, parents=True)
     start = time.monotonic()
     count = 0
     with ExitStack() as stack:
         files = {
             k: stack.enter_context((out / (k + ".jsonl")).open("w", encoding="utf8"))
-            for k in [*GENERATORS, "context"]
+            for k in [*stamps, "context", *(INDEPENDENT if train else {})]
         }
         trained = {k: {} for k in ["list", "ddl"]}
         for db, rows in db_groups(items).items():
-            cat = Catalog(dbs, schemas[db])
-            index, enums = value_index(out, split, dbs, db)
+            cat = Catalog(dbs, schemas[db], dataset=dataset)
+            index, enums = value_index(out, split, dbs, schemas[db])
             for i, item in rows:
                 sid = item["sample_id"]
-                case, raw, matches, views = contexts(item, cat, index, enums, train)
+                initial_values = []
+                case, raw, matches, views = contexts(
+                    item, cat, index, enums, train, dataset=dataset, reference=reference,
+                    independent=initial_values if train else None,
+                )
+                if train:
+                    from training.base_prompts import independent_views
+                    for name, msgs in independent_views(case, cat, initial_values, tok).items():
+                        emit(files[name], pack(tok, item, name, msgs, stamps=INDEPENDENT))
                 tables, extra, fks = p.prepare_bird_tables_pair(
-                    db, cat.physical, cat.tables, case, cat.schema, {}, cat.examples
+                    db, cat.physical, cat.tables, case, cat.schema, notes, cat.examples
                 )
                 target = item.get("target_SQL")
                 if train and (not isinstance(target, str) or not target.strip()):
                     raise ValueError(f"Missing target at {sid}")
-                views["ddl"] = ddl_messages(item, tables, extra, fks, matches, tok, target)
-                ctx = dict(item, source=split, raw=raw, matches=matches)
+                views["ddl"] = ddl_messages(item, tables, extra, fks, matches, tok, target, dataset=dataset)
+                ctx = dict(item, source=split, dataset=dataset, versions=stamps, raw=raw, matches=matches)
+                ctx.pop("projection", None)
                 if train:
                     ctx["target_SQL"] = target
                 emit(files["context"], ctx)
                 for arm, messages in views.items():
-                    emit(files[arm], pack(tok, item, arm, messages))
+                    emit(files[arm], pack(tok, item, arm, messages, stamps=stamps))
                     if train and arm in trained:
                         trained[arm][i] = pack(tok, item, arm, messages, target)
                 count += 1
@@ -165,14 +160,10 @@ def main():
                         flush=True,
                     )
     if train:
-        mixed = spider_rows(args.spider, tok, out)
+        mixed = spider_rows(args.spider, tok, out, extra_rows)
         with (out / "train_list.jsonl").open("w", encoding="utf8") as f:
             for i in sorted(trained["list"]):
                 emit(f, trained["list"][i])
-        if args.schedule:
-            (out / "schedule.json").write_text(
-                json.dumps({"sample_ids": schedule["sample_ids"]}), encoding="utf8"
-            )
         combined = [trained["ddl"][i] for i in sorted(trained["ddl"])] + [
             mixed[i] for i in sorted(mixed)
         ]

@@ -1,65 +1,78 @@
 # LensSQL
 
-**Efficient Single-Backbone Text-to-SQL via Multi-View Generation and Diff-Grounded Selection**
+**LensSQL: Multi-View Generation and Consensus-Guided Selection for Text-to-SQL on a Single Backbone**
 
-## Release scope
+Jingyu Zhang, Xu Zhang, and Lailong Luo
 
-This repository provides source code for training and BIRD-dev evaluation. The DDL generator also uses a subset of Spider training examples.
+LensSQL generates SQL through List, DDL and Base, then ranks candidate answers with a pairwise verifier and execution consensus.
 
-Download the datasets and base models separately. All schema graphs, column projections, training schedules, adapters, and validation scores are produced locally. The release does not include model checkpoints, the original curated training set, or cached predictions.
+![LensSQL architecture](assets/architecture.png)
 
-## Environment
+## Installation
 
-The reference GPU setup used Linux, an NVIDIA RTX 5090, PyTorch 2.10.0 with CUDA 12.8, Transformers 4.57.6, PEFT 0.18.1, and vLLM 0.19.0. Use Python 3.11 for the setup below.
+Run the commands from the repository root in Bash. Use Python 3.11 and a Linux environment with CUDA for training and scoring.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r requirements.txt
 ```
 
-For model serving, use a separate environment with [vLLM 0.19.0](https://docs.vllm.ai/en/v0.19.0/getting_started/installation/gpu/) and a wheel compatible with your CUDA driver. The clients default to `http://127.0.0.1:8000`. Serve the untuned backbone for question rewriting and base sampling. For adapter sampling, load the List and DDL checkpoints with [vLLM's LoRA support](https://docs.vllm.ai/en/v0.19.0/features/lora/) and set the maximum LoRA rank to at least 64.
-
-Use a [Neo4j](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/) server with vector indexes and `vector.similarity.cosine`. The Python driver in `requirements.txt` connects to that server. Prepare separate empty databases or instances for BIRD train and dev. Set `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` in your environment.
+For vLLM, install [requirements-vllm.txt](requirements-vllm.txt) in a separate inference environment. The generation client and question rewriter use an OpenAI-compatible chat endpoint.
 
 ## Data and models
 
-| Resource | Local input |
+Download the resources you need and keep data, checkpoints and outputs outside the repository.
+
+| Resource | Local setting |
 | --- | --- |
-| [BIRD](https://bird-bench.github.io/) | Train and dev questions, schema files, SQLite databases, and database descriptions |
-| [Spider](https://yale-lily.github.io/spider) | `train_spider.json`, `tables.json`, and `database/` for DDL training |
-| [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct) | Shared language model and tokenizer |
-| [BGE-M3](https://huggingface.co/BAAI/bge-m3) | Schema and question embeddings |
-| [BGE-Reranker-v2-M3](https://huggingface.co/BAAI/bge-reranker-v2-m3) | Cross-encoder reranking |
+| [BIRD](https://bird-bench.github.io/) | `BIRD` points to the directory containing `train/` and `dev/`. |
+| [Spider](https://yale-lily.github.io/spider) | `SPIDER` points to the training files used by DDL. Prepare each evaluation split separately. |
+| [Spider-Syn](https://github.com/ygan/Spider-Syn) and [Spider-Realistic](https://zenodo.org/records/5205322) | Use the [Spider import command](preprocessing/README.md#spider-evaluation). |
+| [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct) | `BASE` is the local model directory. `BASE_ID` is its name on the chat server. |
+| [BGE-M3](https://huggingface.co/BAAI/bge-m3) and [BGE-Reranker-v2-M3](https://huggingface.co/BAAI/bge-reranker-v2-m3) | `BGE` and `RERANKER` point to the local model directories. |
 
-Point `--bird` to the directory containing `train/` and `dev/`. Each split should contain `<split>.json`, `<split>_tables.json`, and `<split>_databases/`. Keep the original question order. LensSQL uses one-based row numbers for BIRD train and the supplied question IDs for BIRD dev. Keep `Coder` in the local name of the backbone directory so the training scripts can validate it.
+## Usage
 
-## Workflow
-
-Run modules from the repository root with `python -m`. These commands prepare the BIRD-dev schema and show the graph builder options.
+Set the paths above, then choose a workspace. The guides use `RUN` for shared artifacts and `JOB` for one split.
 
 ```bash
-python -m preprocessing.schema dev --bird ./data/bird --out ./work/dev
-python -m graph.build_graph --help
+RUN="$HOME/lenssql-run"
+BASE_ID=Qwen/Qwen2.5-Coder-7B-Instruct
+API=http://127.0.0.1:8000
+RANKER="$RUN/columns.joblib"
+TRAIN="$RUN/train/inputs"
+mkdir -p "$RUN"
 ```
 
-| Stage | Entry points |
-| --- | --- |
-| Build schema graphs | `preprocessing.schema`, `graph.build_graph` |
-| Rewrite questions and retrieve schema candidates | `preprocessing.rewrite`, `retrieval.retrieve` |
-| Train the column ranker and export projections | `retrieval.rank` |
-| Prepare generation inputs | `preprocessing.prepare` |
-| Sample queries and construct the List schedule | `generation.sample`, `training.build_schedule` |
-| Train the List and DDL adapters | `training.train_list`, `training.train_ddl` |
-| Prepare out-of-fold verifier pairs | `training.folds`, `generation.sample`, `selection.make_pairs`, `training.approve_pairs` |
-| Train the two verifiers | `training.train_verifier` |
-| Select and evaluate BIRD-dev predictions | `generation.sample`, `selection.make_pairs`, `selection.score`, `selection.select_bird`, `evaluation.evaluate_bird` |
+| Step | Guide | Output |
+| --- | --- | --- |
+| 1 | [Prepare schemas](preprocessing/README.md) | Schema metadata and training labels |
+| 2 | [Build the graph and retrieve columns](retrieval/README.md) | Column ranker and schema projections |
+| 3 | [Prepare prompts](preprocessing/README.md#prepare-prompts) | Path inputs and question contexts |
+| 4 | [Train the adapters](training/README.md) | List, DDL and verifier checkpoints |
+| 5 | [Generate and select SQL](selection/README.md) | Predictions and benchmark exports |
+| 6 | [Evaluate](evaluation/README.md) | Per-question verdicts and execution accuracy |
 
-**Training.** Fit the column ranker on BIRD train. Build the List schedule using one greedy and three sampled outputs per training question from the untuned backbone. For each generator fold, train on the retained questions and sample the held-out questions. Reserve training databases for verifier validation and review the proposed training pairs in `review.jsonl`. Set `approved` to `true` only for accepted pairs and pass the reviewed file to `training.approve_pairs`. Train Q and C separately and retain each verifier's `validation_logits.jsonl`.
+For training, complete steps 1–4 on BIRD-train. For inference, repeat steps 1–3 on the evaluation split using the fitted ranker, then run steps 5–6 with the trained adapters.
 
-**BIRD-dev.** Apply the trained ranker to the dev split. Sample six queries for each of `list`, `ddl`, `a`, and `b`. Score the routed pairs with Q and C and supply both validation logit files to `selection.select_bird`. The selector writes `predictions.jsonl` and `predict_dev.json`. Use `predictions.jsonl` with `evaluation.evaluate_bird` to generate `report.json` and `verdicts.jsonl`.
+## Tests
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+## Citation
+
+```bibtex
+@misc{lenssql,
+  author = {Jingyu Zhang and Xu Zhang and Lailong Luo},
+  title  = {{LensSQL}: Multi-View Generation and Consensus-Guided Selection for {Text-to-SQL} on a Single Backbone},
+  note   = {Source code},
+  url    = {https://github.com/RubiaFh/LensSQL}
+}
+```
 
 ## License
 
-The source code is released under the [MIT License](LICENSE).
+[MIT](LICENSE). Third-party datasets, model weights and evaluation tools retain their respective terms.

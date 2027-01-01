@@ -21,8 +21,8 @@ def questions(root, split):
         yield dict(question_id=qid, db_id=db, question=r["question"], evidence=r.get("evidence") or "")
 
 
-def convert(root, schema):
-    cat = Catalog(root, schema)
+def convert(root, schema, dataset="bird"):
+    cat = Catalog(root, schema, dataset=dataset)
     db = cat.db
     meta = descriptions(resolve_db(root, db))
     names = schema.get("table_names", schema["table_names_original"])
@@ -67,8 +67,10 @@ def main():
     schemas = read(root / (args.split + "_tables.json"))
     tables = {}
     start = time.monotonic()
+    marker = root / "dataset.json"
+    dataset = read(marker)["dataset"] if marker.exists() else "bird"
     for i, s in enumerate(schemas, 1):
-        tables[s["db_id"]] = convert(dbs, s)
+        tables[s["db_id"]] = convert(dbs, s, dataset)
         print(
             f"{i}/{len(schemas)} {s['db_id']} ETA {(time.monotonic() - start) * (len(schemas) - i) / i:.1f}s",
             flush=True,

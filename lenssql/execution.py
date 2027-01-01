@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-import math
 import re
 import sqlite3
-import time
 from collections import Counter
 from pathlib import Path
+
+from .runtime import Connection, Execution, install_clock, query
 
 
 def resolve_db(root, db):
@@ -29,7 +28,7 @@ def resolve_db(root, db):
     return candidates[0]
 
 
-def legacy_extract(raw):
+def extract_structured(raw):
 
     objects, blocks = [], []
     try:
@@ -74,8 +73,8 @@ def legacy_extract(raw):
     return "", "unavailable"
 
 
-def legacy_extract_sql(raw):
-    sql, method = legacy_extract(raw)
+def extract_from_response(raw):
+    sql, method = extract_structured(raw)
     if sql:
         return sql, method
     start = re.search(r"(?im)^[ \t]*(?:SELECT\b|WITH\b)", raw)
@@ -145,7 +144,7 @@ def legacy_extract_sql(raw):
 _TAGGED_SQL_RE = re.compile(r"<sql>\s*([\s\S]*?)\s*</sql>", re.I)
 
 
-def extract_cdx_sql(text: str) -> tuple[str, str]:
+def extract_sql(text: str) -> tuple[str, str]:
 
     if not text:
         return "", "empty"
@@ -154,7 +153,7 @@ def extract_cdx_sql(text: str) -> tuple[str, str]:
         sql = m[-1].strip()
         if sql:
             return sql, "sql_tag"
-    sql, method = legacy_extract_sql(text)
+    sql, method = extract_from_response(text)
     return (sql or "").strip(), method
 
 
@@ -163,28 +162,29 @@ def _fset_hash(rows: list[tuple]) -> str:
         if isinstance(v, float) and v.is_integer():
             return ("int", int(v))
         return (type(v).__name__, repr(v))
+    # Keep the historical serialized values. Integer-valued REALs carry an
+    # integer payload, while SQLite INTEGERs carry their repr. The sort key
+    # distinguishes these before comparing payloads of incompatible types.
+    def order(row):
+        return tuple((tag, isinstance(payload, str), payload) for tag, payload in row)
 
-    typed = sorted({tuple(norm_v(v) for v in r) for r in rows})
-    return hashlib.sha256(
-        json.dumps(typed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    typed = sorted({tuple(norm_v(v) for v in r) for r in rows}, key=order)
+    return hashlib.sha256(json.dumps(typed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _exec_exact(conn: sqlite3.Connection, sql: str, timeout_s: float):
+def _exec_exact(conn: sqlite3.Connection, sql: str, timeout_s: float, *, reference=False):
     if not sql or not sql.strip():
         return ("empty", None, 0, [])
-    t0 = time.perf_counter()
-    conn.set_progress_handler(lambda: int(time.perf_counter() - t0 >= timeout_s), 5000)
-    try:
-        rows = conn.execute(sql).fetchall()
-        prev = [
-            [v if isinstance(v, (int, float, str, type(None))) else str(v) for v in r] for r in rows[:5]
-        ]
-        return ("ok", _fset_hash(rows), len(rows), prev)
-    except Exception:
+    result = query(conn, sql, "training_target" if reference else "candidate",
+                   timeout_s, "skip_question" if reference else "discard_candidate",
+                   steps=5000, sample=not reference)
+    if result is None:
         return ("exec_err", None, 0, [])
-    finally:
-        conn.set_progress_handler(None, 0)
+    _, rows = result
+    prev = [
+        [v if isinstance(v, (int, float, str, type(None))) else str(v) for v in r] for r in rows[:5]
+    ]
+    return ("ok", _fset_hash(rows), len(rows), prev)
 
 
 def _is_all_null_preview(nrows: int, preview: list) -> bool:
@@ -202,8 +202,8 @@ def _is_all_zero_preview(nrows: int, preview: list) -> bool:
     )
 
 
-def build_3way_clusters_fixed(
-    rec: dict, arm_names: tuple[str, str, str] = ("fsql", "cdx", "base_cot")
+def cluster_results(
+    rec: dict, arm_names: tuple[str, str, str] = ("list", "ddl", "base")
 ) -> list[dict]:
 
     by_h: dict[str, dict] = {}
@@ -259,85 +259,29 @@ def build_3way_clusters_fixed(
     return cls
 
 
-def eval_policy_plusnull(c_by_sid, h_logits, early_exit_min, mode, beta):
-
-    picks_sql = {}
-    calls = 0
-    for sid, cls in sorted(c_by_sid.items()):
-        ne = [c for c in cls if c["nrows"] > 0][:4]
-        if not ne:
-            picks_sql[sid] = ""
-            continue
-        if len(ne) == 1:
-            picks_sql[sid] = ne[0]["rep_sql"]
-            continue
-        if early_exit_min is not None and ne[0]["votes"] >= early_exit_min:
-            bi = 0
-            if _is_all_zero_preview(ne[bi]["nrows"], ne[bi].get("preview", [])) or _is_all_null_preview(
-                ne[bi]["nrows"], ne[bi].get("preview", [])
-            ):
-                for idx in range(1, len(ne)):
-                    if not _is_all_zero_preview(
-                        ne[idx]["nrows"], ne[idx].get("preview", [])
-                    ) and not _is_all_null_preview(ne[idx]["nrows"], ne[idx].get("preview", [])):
-                        bi = idx
-                        break
-            picks_sql[sid] = ne[bi]["rep_sql"]
-            continue
-        m = len(ne)
-        calls += m * (m - 1)
-        scores = []
-        for i in range(m):
-            tot = 0.0
-            for j in range(m):
-                if i == j:
-                    continue
-                ha, hb = ne[i]["hash"], ne[j]["hash"]
-                d0 = h_logits.get((sid, ha, hb))
-                d1 = h_logits.get((sid, hb, ha))
-                if d0 is not None and d1 is not None:
-                    s_ij = 0.5 * (d0 - d1)
-                elif d0 is not None:
-                    s_ij = d0
-                elif d1 is not None:
-                    s_ij = -d1
-                else:
-                    s_ij = 0.0
-                tot += s_ij + beta * math.log((ne[i]["votes"] + 0.5) / (ne[j]["votes"] + 0.5))
-            scores.append((tot, ne[i]["votes"], -i, i))
-        scores.sort(reverse=True)
-        order = [x[3] for x in scores]
-        bi = order[0]
-        if _is_all_zero_preview(ne[bi]["nrows"], ne[bi].get("preview", [])) or _is_all_null_preview(
-            ne[bi]["nrows"], ne[bi].get("preview", [])
-        ):
-            for idx in order[1:]:
-                if not _is_all_zero_preview(
-                    ne[idx]["nrows"], ne[idx].get("preview", [])
-                ) and not _is_all_null_preview(ne[idx]["nrows"], ne[idx].get("preview", [])):
-                    bi = idx
-                    break
-        picks_sql[sid] = ne[bi]["rep_sql"]
-    return {"picks_sql": picks_sql, "avg_calls": round(calls / max(1, len(c_by_sid)), 3)}
-
-
 def weighted_clusters(raw_clusters, wb: float):
+    """Weight each draw. Successful zero-row results compete with all other results."""
     out = []
     for c in raw_clusters:
-        c2 = copy.deepcopy(c)
-        av = c.get("arm_votes") or {}
-        eff = float(av.get("fsql", 0)) + float(av.get("cdx", 0)) + wb * float(av.get("base_cot", 0))
-        c2["votes"] = eff
-        out.append(c2)
-    ne_all = [c for c in out if c.get("nrows", 0) > 0]
-    ne_all.sort(key=lambda c: (-c["votes"], c.get("rank", 0)))
+        av = c["arm_votes"]
+        votes = av.get("list", 0) + av.get("ddl", 0) + wb * av.get("base", 0)
+        out.append(dict(c, votes=float(votes)))
+    out.sort(key=lambda c: (
+        -c["votes"], c["all_null"], -sum(c["arm_votes"].values()),
+        -len(c["arm_votes"]), len(c["rep_sql"])
+    ))
+    for rank, c in enumerate(out):
+        c["rank"] = rank
+    return out
 
-    rest = [c for c in out if c.get("nrows", 0) <= 0]
-    return ne_all + rest
 
-
-def connect(path):
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+def connect(path, *, runtime=None):
+    runtime = runtime or Execution(path)
+    if runtime.database.resolve() != Path(path).resolve():
+        raise ValueError("Execution context belongs to another database")
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, factory=Connection)
+    conn.runtime = runtime
+    install_clock(conn, runtime.as_of)
     conn.execute("PRAGMA query_only=ON")
     conn.execute("PRAGMA trusted_schema=OFF")
 
