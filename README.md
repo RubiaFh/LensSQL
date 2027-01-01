@@ -62,17 +62,6 @@ For training, complete steps 1â€“4 on BIRD-train. For inference, repeat steps 1â
 python -B -m unittest discover -s tests -v
 ```
 
-## Citation
-
-```bibtex
-@misc{lenssql,
-  author = {Jingyu Zhang and Xu Zhang and Lailong Luo},
-  title  = {{LensSQL}: Multi-View Generation and Consensus-Guided Selection for {Text-to-SQL} on a Single Backbone},
-  note   = {Source code},
-  url    = {https://github.com/RubiaFh/LensSQL}
-}
-```
-
 ## License
 
 [MIT](LICENSE). Third-party datasets, model weights and evaluation tools retain their respective terms.
